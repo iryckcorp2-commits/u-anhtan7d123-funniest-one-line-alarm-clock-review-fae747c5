@@ -1,0 +1,189 @@
+name: makefun-submit
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Read makefun config
+        id: config
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          with open(".makefun/config.json", encoding="utf-8") as f:
+              cfg = json.load(f)
+          keys = ["slug", "title", "prompt_file", "session_file", "usage_file", "system_prompt_file"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key in keys:
+                  out.write(f"{key}={cfg[key]}\n")
+          PY
+
+      - name: Download and verify make.fun kit
+        id: kit
+        shell: bash
+        env:
+          SLUG: ${{ steps.config.outputs.slug }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -D kit-headers.txt -o kit.tgz "https://make.fun/c/${SLUG}/kit"
+          expected="$(grep -i '^x-kit-tarball-sha256:' kit-headers.txt | tr -d '\r' | awk '{print $2}')"
+          test -n "$expected"
+          actual="$(sha256sum kit.tgz | awk '{print $1}')"
+          echo "expected: $expected"
+          echo "actual:   $actual"
+          test "$expected" = "$actual"
+          mkdir -p .makefun-kit
+          tar -xzf kit.tgz -C .makefun-kit --strip-components=1
+          cli=".makefun-kit/cli/makefun.mjs"
+          test -f "$cli"
+          echo "cli=$cli" >> "$GITHUB_OUTPUT"
+          echo "CLI: $cli"
+
+      - name: Write wallet
+        shell: bash
+        env:
+          MAKEFUN_WALLET_JSON: ${{ secrets.MAKEFUN_WALLET_JSON }}
+        run: |
+          set -euo pipefail
+          test -n "$MAKEFUN_WALLET_JSON"
+          printf '%s' "$MAKEFUN_WALLET_JSON" > "$RUNNER_TEMP/wallet.json"
+          chmod 600 "$RUNNER_TEMP/wallet.json"
+
+      - name: Run entry and check gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 main.py
+          python3 - <<'PY'
+          from pathlib import Path
+          text = Path("output/entry.txt").read_text(encoding="utf-8")
+          lines = text.splitlines()
+          assert len(lines) == 1, "entry.txt must be one line"
+          assert 1 <= len(lines[0]) <= 140, "entry.txt must be 1-140 characters"
+          print(f"entry.txt OK: {len(lines[0])} characters")
+          print(lines[0])
+          PY
+
+      - name: Bundle transcripts
+        shell: bash
+        env:
+          CLI: ${{ steps.kit.outputs.cli }}
+        run: |
+          set -euo pipefail
+          touch .makefun/session-workflow.jsonl .makefun/parent-session.jsonl
+          node "$CLI" bundle \
+            --repo . \
+            --no-discover \
+            --session "${{ steps.config.outputs.session_file }}" \
+            --session .makefun/session-workflow.jsonl \
+            --parent-session .makefun/parent-session.jsonl \
+            --prompt-file "${{ steps.config.outputs.prompt_file }}" \
+            --prompt-origin handed-off \
+            --prompt-via "Leo approval handed off by parent agent to builder subagent" \
+            --muse-usage "${{ steps.config.outputs.usage_file }}" \
+            --system-prompt "${{ steps.config.outputs.system_prompt_file }}" \
+            --provider meta \
+            --model muse-spark-1.3 \
+            --mcp none \
+            --effort default \
+            --instructions none \
+            --out bundle
+
+      - name: Check bundle
+        shell: bash
+        env:
+          CLI: ${{ steps.kit.outputs.cli }}
+        run: |
+          set -euo pipefail
+          node "$CLI" check \
+            --repo . \
+            --commit "$GITHUB_SHA" \
+            --transcripts bundle \
+            --json | tee check.json
+          python3 - <<'PY'
+          import json, sys
+          with open("check.json", encoding="utf-8") as f:
+              data = json.load(f)
+          failures = []
+          def walk(node, path=""):
+              if isinstance(node, dict):
+                  for key, value in node.items():
+                      if key == "failed" and value not in (0, False, None, [], {}, ""):
+                          failures.append((path + "/" + key, value))
+                      if key == "status" and value == "failed":
+                          failures.append((path + "/" + key, value))
+                      walk(value, path + "/" + key)
+              elif isinstance(node, list):
+                  for i, value in enumerate(node):
+                      walk(value, f"{path}[{i}]")
+          walk(data)
+          if failures:
+              print(f"check failed: {failures}", file=sys.stderr)
+              sys.exit(1)
+          print("check OK: no failed entries")
+          PY
+
+      - name: Submit to make.fun
+        shell: bash
+        env:
+          CLI: ${{ steps.kit.outputs.cli }}
+          MAKEFUN_API_KEY: ${{ secrets.MAKEFUN_API_KEY }}
+        run: |
+          set -euo pipefail
+          node "$CLI" submit \
+            --competition "${{ steps.config.outputs.slug }}" \
+            --repo-url "https://github.com/${GITHUB_REPOSITORY}" \
+            --commit "$GITHUB_SHA" \
+            --title "${{ steps.config.outputs.title }}" \
+            --bundle bundle \
+            --keypair "$RUNNER_TEMP/wallet.json" \
+            --json | tee submission.json
+
+      - name: Record submission
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "# Submission"
+            echo
+            echo "- Slug: ${{ steps.config.outputs.slug }}"
+            echo "- Title: ${{ steps.config.outputs.title }}"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Repository: https://github.com/${GITHUB_REPOSITORY}"
+            echo
+            echo '```json'
+            cat submission.json
+            echo '```'
+          } > SUBMISSION.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add SUBMISSION.md
+          if git diff --cached --quiet; then
+            echo "SUBMISSION.md unchanged"
+          else
+            git commit -m "Record make.fun submission [skip ci]"
+            git push
+          fi
+
+      - name: Remove wallet
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/wallet.json"
